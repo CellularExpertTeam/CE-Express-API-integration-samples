@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, shrink-to-fit=no"
+    />
+    <title>Quick RF prediction | Sample | CE Express API</title>
+
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      calcite-panel {
+        max-height: calc(100vh - 30px);
+      }
+      #panel {
+        width: 300px;
+        padding: 12px;
+      }
+      #cellParameters {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        column-gap: 8px;
+      }
+      #status {
+        margin-top: 8px;
+        font-size: 13px;
+      }
+    </style>
+
+    <!-- Load the ArcGIS Maps SDK for JavaScript (map components and Calcite included) from CDN -->
+    <script type="module" src="https://js.arcgis.com/5.1/"></script>
+  </head>
+
+  <body>
+    <arcgis-map basemap="gray-vector" center="10,50" zoom="4">
+      <arcgis-zoom slot="top-left"></arcgis-zoom>
+      <arcgis-layer-list
+        slot="top-left"
+        visibility-appearance="checkbox"
+        show-errors
+      ></arcgis-layer-list>
+      <calcite-panel
+        slot="top-right"
+        heading="Quick RF prediction"
+        description="CE Express API sample"
+      >
+        <div id="panel">
+          <div id="apiSection">
+            <calcite-label
+              >CE Express API URL
+              <calcite-input-text
+                id="apiUrl"
+                placeholder="https://your-server/express/api"
+              ></calcite-input-text
+            ></calcite-label>
+            <calcite-button id="connect" width="full">Connect</calcite-button>
+          </div>
+          <calcite-label
+            >Workspace <calcite-select id="workspace"></calcite-select
+          ></calcite-label>
+          <calcite-label
+            >Cell/raster size (m)
+            <calcite-input-number
+              id="cellSize"
+              min="0.01"
+              max="1000"
+            ></calcite-input-number
+          ></calcite-label>
+          <calcite-label
+            >Cell template <calcite-select id="cellTemplate"></calcite-select
+          ></calcite-label>
+          <!-- One input per cell parameter sent to the API (see CELL_PARAMETERS below) -->
+          <div id="cellParameters"></div>
+          <div id="status"></div>
+          <calcite-progress
+            id="progress"
+            type="indeterminate"
+            hidden
+          ></calcite-progress>
+        </div>
+      </calcite-panel>
+    </arcgis-map>
+
+    <script type="module">
+      // --------------------------------------------------------------------------
+      // Settings
+      // --------------------------------------------------------------------------
+      // CE Express API URL, e.g. "https://your-server/express/api". Leave it empty to enter it on the page
+      // (it is then remembered in this browser) or to pass it in the page address: ?api=https://...
+      const CE_API_URL = "";
+      // Optional OAuth app ID for the Portal sign-in (empty = the CE Express server's own). Also: ?appId=...
+      const ESRI_APP_ID = "";
+      const DEFAULT_CELL_SIZE = 100; // raster resolution, m
+
+      // Field strength colours (dBm): each band runs from its "min" up to the next band's "min"
+      const FIELD_STRENGTH_BANDS = [
+        { min: -110, color: "#2b83ba" },
+        { min: -100, color: "#80bfac" },
+        { min: -90, color: "#c7e9ad" },
+        { min: -80, color: "#ffffbf" },
+        { min: -70, color: "#fdae61" },
+        { min: -60, color: "#d7191c" },
+      ];
+
+      // Cell parameters sent to the API – one input each, filled from the selected cell template
+      const CELL_PARAMETERS = [
+        { name: "height", label: "Height (m)" },
+        { name: "azimuth", label: "Azimuth (°)" },
+        { name: "tilt", label: "Mech. tilt (°)" },
+        { name: "electrical_tilt", label: "Elec. tilt (°)" },
+        { name: "frequency", label: "Frequency (MHz)" },
+        { name: "bandwidth", label: "Bandwidth (MHz)" },
+        { name: "power", label: "Power (dBm)" },
+        { name: "misc_loss", label: "Misc. loss (dB)" },
+        { name: "tx_mimo", label: "TX MIMO" },
+        { name: "subcarrier_spacing", label: "Subcarrier sp. (kHz)" },
+        { name: "antenna_id", label: "Antenna ID" },
+        { name: "prediction_model_id", label: "Prediction model ID" },
+        {
+          name: "prediction_model_configuration_id",
+          label: "Model config. ID",
+        },
+      ];
+
+      const [
+        Graphic,
+        GraphicsLayer,
+        ImageryTileLayer,
+        Portal,
+        IdentityManager,
+        OAuthInfo,
+        Extent,
+        SpatialReference,
+        projectOperator,
+      ] = await $arcgis.import([
+        "@arcgis/core/Graphic.js",
+        "@arcgis/core/layers/GraphicsLayer.js",
+        "@arcgis/core/layers/ImageryTileLayer.js",
+        "@arcgis/core/portal/Portal.js",
+        "@arcgis/core/identity/IdentityManager.js",
+        "@arcgis/core/identity/OAuthInfo.js",
+        "@arcgis/core/geometry/Extent.js",
+        "@arcgis/core/geometry/SpatialReference.js",
+        "@arcgis/core/geometry/operators/projectOperator.js",
+      ]);
+
+      const viewElement = document.querySelector("arcgis-map");
+      const $ = (id) => document.getElementById(id);
+      const setStatus = (text, busy = false) => {
+        $("status").textContent = text;
+        $("progress").hidden = !busy;
+      };
+
+      // Values remembered in this browser – shared by all samples on the same site
+      const recall = (key) => {
+        try {
+          return localStorage.getItem("ceExpressSamples." + key);
+        } catch {
+          return null;
+        }
+      };
+      const remember = (key, value) => {
+        try {
+          localStorage.setItem("ceExpressSamples." + key, value);
+        } catch {}
+      };
+
+      // --------------------------------------------------------------------------
+      // CE Express API: address, requests and sign-in
+      // --------------------------------------------------------------------------
+      // The API address: from the settings, the page address (?api=...) or the last one used in this browser
+      const pageParameters = new URLSearchParams(location.search);
+      const apiUrl = (
+        CE_API_URL ||
+        pageParameters.get("api") ||
+        recall("apiUrl") ||
+        ""
+      ).replace(/\/+$/, "");
+      if (pageParameters.has("api")) remember("apiUrl", apiUrl);
+      let token; // CE Express API token
+
+      // Calls the CE Express API (POST when a body is given) and returns the "data" part of the response
+      async function callCeApi(path, body) {
+        const url =
+          apiUrl +
+          path +
+          (token ? (path.includes("?") ? "&" : "?") + "token=" + token : "");
+        const response = await fetch(
+          url,
+          body && {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          },
+        ).catch(() => {
+          throw new Error(`Cannot reach the CE Express API at ${apiUrl}`);
+        });
+        const json = await response.json();
+        if (json.error) throw new Error(json.error);
+        return json.data;
+      }
+
+      // Signs in through the ArcGIS Portal of the CE Express server, then logs in to CE Express.
+      // Shortcut: an existing CE Express token in the page address (?token=...) skips the sign-in.
+      async function signIn() {
+        token = pageParameters.get("token");
+        if (token) return "existing token";
+
+        const { portalUrl, esriAppId } = await callCeApi("/appInfo"); // Portal used by this CE Express server
+        const appId = ESRI_APP_ID || pageParameters.get("appId") || esriAppId; // OAuth app (this page must be a redirect URI)
+        if (appId)
+          IdentityManager.registerOAuthInfos([
+            new OAuthInfo({ appId, portalUrl, popup: false }),
+          ]);
+        const portal = new Portal({ url: portalUrl, authMode: "immediate" }); // shows the Portal sign-in
+        await portal.load();
+
+        const { userId, token: portalToken } = portal.credential;
+        ({ token } = await callCeApi("/users/login", {
+          type: "esri",
+          email: userId,
+          password: portalToken,
+        }));
+        return userId;
+      }
+
+      // Workspace details (name, coordinate system, extent). The API returns "epsg" as a number or as text.
+      const workspaces = {};
+      const getWorkspace = async (id) =>
+        (workspaces[id] ??= await callCeApi(`/workspaces/${id}`));
+      const workspaceSpatialReference = (workspace) =>
+        new SpatialReference({ wkid: Number(workspace.epsg) });
+
+      // Zooms the map to the extent of a workspace
+      async function zoomToWorkspace(id) {
+        const workspace = await getWorkspace(id);
+        const {
+          extent_xmin: xmin,
+          extent_ymin: ymin,
+          extent_xmax: xmax,
+          extent_ymax: ymax,
+        } = workspace;
+        if (xmin == null) return;
+        const extent = new Extent({
+          xmin,
+          ymin,
+          xmax,
+          ymax,
+          spatialReference: workspaceSpatialReference(workspace),
+        });
+        await viewElement.goTo(
+          projectOperator.execute(extent, viewElement.spatialReference),
+        );
+      }
+
+      // Fills a calcite-select with [{ value, label }] and selects "selected" (IDs may come as text)
+      function fillSelect(select, items, selected) {
+        select.replaceChildren(
+          ...items.map(({ value, label }) =>
+            Object.assign(document.createElement("calcite-option"), {
+              value,
+              textContent: label,
+              selected: String(value) === String(selected),
+            }),
+          ),
+        );
+      }
+
+      // Picks the remembered ID if it is in the list, otherwise the first one
+      const rememberedOrFirst = (list, key) =>
+        (list.find((item) => String(item.object_id) === recall(key)) ?? list[0])
+          ?.object_id;
+
+      // --------------------------------------------------------------------------
+      // Panel: workspaces, cell templates and cell parameter inputs
+      // --------------------------------------------------------------------------
+      for (const { name, label } of CELL_PARAMETERS) {
+        $("cellParameters").insertAdjacentHTML(
+          "beforeend",
+          `<calcite-label>${label}<calcite-input-number id="${name}"></calcite-input-number></calcite-label>`,
+        );
+      }
+      $("cellSize").setAttribute("value", DEFAULT_CELL_SIZE);
+      let workspaceId,
+        templates = [];
+
+      // Lists the workspaces available to the user (GET /workspaces); selects the last one used
+      async function loadWorkspaces() {
+        const list = await callCeApi("/workspaces");
+        if (!list.length) throw new Error("No workspaces available");
+        for (const workspace of list)
+          workspaces[workspace.object_id] = workspace;
+        workspaceId = rememberedOrFirst(list, "workspaceId");
+        fillSelect(
+          $("workspace"),
+          list.map((w) => ({ value: w.object_id, label: w.workspace_name })),
+          workspaceId,
+        );
+      }
+
+      // Lists the cell templates of the server by name (GET /featureTemplates); selects the last one used
+      async function loadCellTemplates() {
+        templates = (await callCeApi("/featureTemplates")).cells;
+        const templateId = rememberedOrFirst(templates, "quickRf.templateId");
+        fillSelect(
+          $("cellTemplate"),
+          templates.map((t) => ({ value: t.object_id, label: t.cell_name })),
+          templateId,
+        );
+        applyCellTemplate(templateId);
+      }
+
+      // Fills the cell parameter inputs with the values of a template
+      function applyCellTemplate(templateId) {
+        const template = templates.find(
+          (t) => String(t.object_id) === String(templateId),
+        );
+        for (const { name } of CELL_PARAMETERS) {
+          if (template?.[name] != null)
+            $(name).value = String(Number(template[name]));
+        }
+      }
+
+      // --------------------------------------------------------------------------
+      // Quick RF prediction
+      // --------------------------------------------------------------------------
+      await viewElement.viewOnReady();
+      await projectOperator.load();
+      const transmitterLayer = new GraphicsLayer({
+        title: "Transmitter",
+        listMode: "hide",
+      });
+      viewElement.map.add(transmitterLayer);
+      let transmitterPoint, resultLayer;
+
+      // Sends the transmitter and the cell parameters to the API and shows the field strength raster
+      async function quickRfPrediction() {
+        const workspace = await getWorkspace(workspaceId);
+        // The API works in the workspace coordinate system
+        const { x, y } = projectOperator.execute(
+          transmitterPoint,
+          workspaceSpatialReference(workspace),
+        );
+        const cell = { x, y, cell_name: "Quick RF prediction sample" };
+        for (const { name } of CELL_PARAMETERS) {
+          if ($(name).value !== "") cell[name] = Number($(name).value);
+        }
+        setStatus("Calculating…", true);
+
+        // The prediction is calculated straight away: the response is the finished task
+        const task = await callCeApi(`/${workspaceId}/calculations/quickRf`, {
+          calculationName: "Quick RF prediction sample",
+          cellSize: Number($("cellSize").value),
+          cell,
+        });
+        const results =
+          typeof task.result_list === "string"
+            ? JSON.parse(task.result_list)
+            : task.result_list;
+
+        // The field strength GeoTIFF (dBm) is streamed straight from the API; it replaces the previous result
+        const bands = [...FIELD_STRENGTH_BANDS].sort((a, b) => a.min - b.min);
+        viewElement.map.remove(resultLayer);
+        resultLayer = new ImageryTileLayer({
+          title: `Quick RF prediction ${task.object_id} (dBm)`,
+          url: `${apiUrl}/${workspaceId}/calculations/tasks/${task.object_id}/results/files/${results[0].fileName}`,
+          customParameters: { token, volatile: true }, // quick prediction results are temporary (volatile)
+          renderer: {
+            type: "class-breaks",
+            field: "value",
+            classBreakInfos: bands.map((band, i) => ({
+              minValue: band.min,
+              maxValue: bands[i + 1]?.min ?? Number.MAX_VALUE,
+              label: `≥ ${band.min}`,
+              symbol: { type: "simple-fill", color: band.color },
+            })),
+          },
+          opacity: 0.7,
+        });
+        viewElement.map.add(resultLayer, 0);
+        setStatus(
+          `Task ${task.object_id} done – click on the map or change a value to recalculate`,
+        );
+      }
+
+      // Runs the prediction; changes made while one is running are calculated right after it
+      let running = false,
+        pending = false;
+      async function calculate() {
+        if (!transmitterPoint || !templates.length) return;
+        if (running) return void (pending = true);
+        running = true;
+        try {
+          await quickRfPrediction();
+        } catch (error) {
+          setStatus("Error: " + error.message);
+        }
+        running = false;
+        if (pending) {
+          pending = false;
+          calculate();
+        }
+      }
+
+      // Click on the map: place the transmitter there and calculate
+      viewElement.addEventListener("arcgisViewClick", (event) => {
+        transmitterPoint = event.detail.mapPoint;
+        transmitterLayer.removeAll();
+        transmitterLayer.add(
+          new Graphic({
+            geometry: transmitterPoint,
+            symbol: {
+              type: "simple-marker",
+              style: "circle",
+              size: 12,
+              color: [0, 92, 175],
+              outline: { color: "white", width: 2 },
+            },
+          }),
+        );
+        calculate();
+      });
+
+      // Recalculate whenever a value in the panel changes
+      $("panel").addEventListener("calciteInputNumberChange", calculate);
+      $("cellTemplate").addEventListener("calciteSelectChange", (event) => {
+        remember("quickRf.templateId", event.target.value);
+        applyCellTemplate(event.target.value);
+        calculate();
+      });
+      // Another workspace: clear the transmitter and the result, and zoom to the workspace
+      $("workspace").addEventListener("calciteSelectChange", (event) => {
+        workspaceId = event.target.value;
+        remember("workspaceId", workspaceId);
+        transmitterPoint = null;
+        transmitterLayer.removeAll();
+        viewElement.map.remove(resultLayer);
+        setStatus("Click on the map to place a transmitter");
+        zoomToWorkspace(workspaceId).catch((error) =>
+          setStatus("Error: " + error.message),
+        );
+      });
+
+      // Result raster in the layer list: legend and a "Remove" action
+      const layerList = document.querySelector("arcgis-layer-list");
+      layerList.listItemCreatedFunction = ({ item }) => {
+        if (item.layer.type !== "imagery-tile") return;
+        item.panel = { content: "legend", open: true };
+        item.actionsSections = [
+          [{ title: "Remove", icon: "trash", id: "remove" }],
+        ];
+      };
+      layerList.addEventListener(
+        "arcgisTriggerAction",
+        ({ detail: { action, item } }) => {
+          if (action.id === "remove") viewElement.map.remove(item.layer);
+        },
+      );
+
+      // --------------------------------------------------------------------------
+      // Start
+      // --------------------------------------------------------------------------
+      // "Connect" remembers the entered API URL and reloads the page, which then connects to it
+      $("apiSection").hidden = Boolean(CE_API_URL);
+      $("apiUrl").value = apiUrl;
+      $("connect").addEventListener("click", () => {
+        const url = $("apiUrl").value.trim();
+        if (!url) return;
+        remember("apiUrl", url);
+        location.href = location.pathname;
+      });
+
+      if (!apiUrl) {
+        setStatus("Enter the URL of your CE Express API and click Connect.");
+      } else {
+        // Sign in, list the workspaces and cell templates, and zoom to the workspace
+        try {
+          setStatus("Signing in…", true);
+          const user = await signIn();
+          await loadWorkspaces();
+          await loadCellTemplates();
+          await zoomToWorkspace(workspaceId);
+          setStatus(
+            `Signed in (${user}) – click on the map to place a transmitter`,
+          );
+        } catch (error) {
+          setStatus("Error: " + error.message);
+        }
+      }
+    </script>
+  </body>
+</html>

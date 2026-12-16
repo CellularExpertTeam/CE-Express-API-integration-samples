@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, shrink-to-fit=no"
+    />
+    <title>EMF calculation (2D) | Sample | CE Express API</title>
+
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      #panel {
+        width: 260px;
+        padding: 12px;
+      }
+      #panel calcite-button {
+        margin-top: 8px;
+      }
+      #status {
+        margin-top: 8px;
+        font-size: 13px;
+      }
+    </style>
+
+    <!-- Load the ArcGIS Maps SDK for JavaScript (map components and Calcite included) from CDN -->
+    <script type="module" src="https://js.arcgis.com/5.1/"></script>
+  </head>
+
+  <body>
+    <arcgis-map basemap="gray-vector" center="10,50" zoom="4">
+      <arcgis-zoom slot="top-left"></arcgis-zoom>
+      <calcite-panel
+        slot="top-right"
+        heading="EMF calculation (2D)"
+        description="CE Express API sample"
+      >
+        <div id="panel">
+          <div id="apiSection">
+            <calcite-label
+              >CE Express API URL
+              <calcite-input-text
+                id="apiUrl"
+                placeholder="https://your-server/express/api"
+              ></calcite-input-text
+            ></calcite-label>
+            <calcite-button id="connect" width="full">Connect</calcite-button>
+          </div>
+          <calcite-label
+            >Workspace <calcite-select id="workspace"></calcite-select
+          ></calcite-label>
+          <calcite-label
+            >Cell template (values the cells do not define)
+            <calcite-select id="cellTemplate"></calcite-select
+          ></calcite-label>
+          <calcite-label
+            >Cell/raster size (m)
+            <calcite-input-number
+              id="cellSize"
+              min="0.01"
+              max="1000"
+            ></calcite-input-number
+          ></calcite-label>
+          <calcite-button id="calculate" width="full" disabled
+            >Calculate EMF</calcite-button
+          >
+          <div id="status"></div>
+          <calcite-progress
+            id="progress"
+            type="indeterminate"
+            hidden
+          ></calcite-progress>
+        </div>
+      </calcite-panel>
+      <arcgis-layer-list
+        slot="top-right"
+        visibility-appearance="checkbox"
+        show-errors
+      ></arcgis-layer-list>
+    </arcgis-map>
+
+    <script type="module">
+      // --------------------------------------------------------------------------
+      // Settings
+      // --------------------------------------------------------------------------
+      // CE Express API URL, e.g. "https://your-server/express/api". Leave it empty to enter it on the page
+      // (it is then remembered in this browser) or to pass it in the page address: ?api=https://...
+      const CE_API_URL = "";
+      // Optional OAuth app ID for the Portal sign-in (empty = the CE Express server's own). Also: ?appId=...
+      const ESRI_APP_ID = "";
+      const DEFAULT_CELL_SIZE = 10; // raster resolution, m
+
+      // EMF exposure colours (mW/m²): each band runs from its "min" up to the next band's "min"
+      const EMF_BANDS = [
+        { min: 0.01, color: "#4575b4" },
+        { min: 0.1, color: "#91bfdb" },
+        { min: 1, color: "#fee090" },
+        { min: 10, color: "#fc8d59" },
+        { min: 100, color: "#d73027" },
+      ];
+
+      const [
+        Graphic,
+        FeatureLayer,
+        ImageryTileLayer,
+        Portal,
+        IdentityManager,
+        OAuthInfo,
+        Point,
+        Extent,
+        SpatialReference,
+        projectOperator,
+      ] = await $arcgis.import([
+        "@arcgis/core/Graphic.js",
+        "@arcgis/core/layers/FeatureLayer.js",
+        "@arcgis/core/layers/ImageryTileLayer.js",
+        "@arcgis/core/portal/Portal.js",
+        "@arcgis/core/identity/IdentityManager.js",
+        "@arcgis/core/identity/OAuthInfo.js",
+        "@arcgis/core/geometry/Point.js",
+        "@arcgis/core/geometry/Extent.js",
+        "@arcgis/core/geometry/SpatialReference.js",
+        "@arcgis/core/geometry/operators/projectOperator.js",
+      ]);
+
+      const viewElement = document.querySelector("arcgis-map");
+      const $ = (id) => document.getElementById(id);
+      const setStatus = (text, busy = false) => {
+        $("status").textContent = text;
+        $("progress").hidden = !busy;
+      };
+
+      // Values remembered in this browser – shared by all samples on the same site
+      const recall = (key) => {
+        try {
+          return localStorage.getItem("ceExpressSamples." + key);
+        } catch {
+          return null;
+        }
+      };
+      const remember = (key, value) => {
+        try {
+          localStorage.setItem("ceExpressSamples." + key, value);
+        } catch {}
+      };
+
+      // --------------------------------------------------------------------------
+      // CE Express API: address, requests and sign-in
+      // --------------------------------------------------------------------------
+      // The API address: from the settings, the page address (?api=...) or the last one used in this browser
+      const pageParameters = new URLSearchParams(location.search);
+      const apiUrl = (
+        CE_API_URL ||
+        pageParameters.get("api") ||
+        recall("apiUrl") ||
+        ""
+      ).replace(/\/+$/, "");
+      if (pageParameters.has("api")) remember("apiUrl", apiUrl);
+      let token; // CE Express API token
+
+      // Calls the CE Express API (POST when a body is given) and returns the "data" part of the response
+      async function callCeApi(path, body) {
+        const url =
+          apiUrl +
+          path +
+          (token ? (path.includes("?") ? "&" : "?") + "token=" + token : "");
+        const response = await fetch(
+          url,
+          body && {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          },
+        ).catch(() => {
+          throw new Error(`Cannot reach the CE Express API at ${apiUrl}`);
+        });
+        const json = await response.json();
+        if (json.error) throw new Error(json.error);
+        return json.data;
+      }
+
+      // Signs in through the ArcGIS Portal of the CE Express server, then logs in to CE Express.
+      // Shortcut: an existing CE Express token in the page address (?token=...) skips the sign-in.
+      async function signIn() {
+        token = pageParameters.get("token");
+        if (token) return "existing token";
+
+        const { portalUrl, esriAppId } = await callCeApi("/appInfo"); // Portal used by this CE Express server
+        const appId = ESRI_APP_ID || pageParameters.get("appId") || esriAppId; // OAuth app (this page must be a redirect URI)
+        if (appId)
+          IdentityManager.registerOAuthInfos([
+            new OAuthInfo({ appId, portalUrl, popup: false }),
+          ]);
+        const portal = new Portal({ url: portalUrl, authMode: "immediate" }); // shows the Portal sign-in
+        await portal.load();
+
+        const { userId, token: portalToken } = portal.credential;
+        ({ token } = await callCeApi("/users/login", {
+          type: "esri",
+          email: userId,
+          password: portalToken,
+        }));
+        return userId;
+      }
+
+      // Workspace details (name, coordinate system, extent). The API returns "epsg" as a number or as text.
+      const workspaces = {};
+      const getWorkspace = async (id) =>
+        (workspaces[id] ??= await callCeApi(`/workspaces/${id}`));
+      const workspaceSpatialReference = (workspace) =>
+        new SpatialReference({ wkid: Number(workspace.epsg) });
+
+      // Fills a calcite-select with [{ value, label }] and selects "selected" (IDs may come as text)
+      function fillSelect(select, items, selected) {
+        select.replaceChildren(
+          ...items.map(({ value, label }) =>
+            Object.assign(document.createElement("calcite-option"), {
+              value,
+              textContent: label,
+              selected: String(value) === String(selected),
+            }),
+          ),
+        );
+      }
+
+      // Picks the remembered ID if it is in the list, otherwise the first one
+      const rememberedOrFirst = (list, key) =>
+        (list.find((item) => String(item.object_id) === recall(key)) ?? list[0])
+          ?.object_id;
+
+      // --------------------------------------------------------------------------
+      // Panel: workspaces and cell templates
+      // --------------------------------------------------------------------------
+      $("cellSize").setAttribute("value", DEFAULT_CELL_SIZE);
+      let workspaceId;
+
+      // Lists the workspaces available to the user (GET /workspaces); selects the last one used
+      async function loadWorkspaces() {
+        const list = await callCeApi("/workspaces");
+        if (!list.length) throw new Error("No workspaces available");
+        for (const workspace of list)
+          workspaces[workspace.object_id] = workspace;
+        workspaceId = rememberedOrFirst(list, "workspaceId");
+        fillSelect(
+          $("workspace"),
+          list.map((w) => ({ value: w.object_id, label: w.workspace_name })),
+          workspaceId,
+        );
+      }
+
+      // Lists the cell templates of the server by name (GET /featureTemplates); selects the last one used
+      async function loadCellTemplates() {
+        const templates = (await callCeApi("/featureTemplates")).cells;
+        fillSelect(
+          $("cellTemplate"),
+          templates.map((t) => ({ value: t.object_id, label: t.cell_name })),
+          rememberedOrFirst(templates, "emf.templateId"),
+        );
+      }
+
+      // --------------------------------------------------------------------------
+      // Cells
+      // --------------------------------------------------------------------------
+      await viewElement.viewOnReady();
+      await projectOperator.load();
+      let cellsLayer,
+        cells = [];
+
+      // Cell symbol: a wedge with its tip on the cell location, rotated by the "azimuth" field
+      const cellRenderer = {
+        type: "simple",
+        symbol: {
+          type: "cim",
+          data: {
+            type: "CIMSymbolReference",
+            symbol: {
+              type: "CIMPointSymbol",
+              symbolLayers: [
+                {
+                  type: "CIMVectorMarker",
+                  enable: true,
+                  size: 40,
+                  frame: { xmin: -16, ymin: -16, xmax: 16, ymax: 16 },
+                  markerGraphics: [
+                    {
+                      type: "CIMMarkerGraphic",
+                      geometry: {
+                        rings: [
+                          [
+                            [0, 0],
+                            [-6, 16],
+                            [6, 16],
+                            [0, 0],
+                          ],
+                        ],
+                      },
+                      symbol: {
+                        type: "CIMPolygonSymbol",
+                        symbolLayers: [
+                          {
+                            type: "CIMSolidFill",
+                            enable: true,
+                            color: [0, 92, 175, 255],
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+        visualVariables: [
+          { type: "rotation", field: "azimuth", rotationType: "geographic" },
+        ],
+      };
+
+      // Loads the cells of the workspace as a client-side feature layer and zooms to the workspace
+      async function loadCells() {
+        setStatus("Loading cells…", true);
+        const workspace = await getWorkspace(workspaceId);
+        cells = await callCeApi(`/${workspaceId}/features/cells`);
+
+        viewElement.map.remove(cellsLayer);
+        cellsLayer = new FeatureLayer({
+          title: `Cells – ${workspace.workspace_name} (${cells.length})`,
+          objectIdField: "object_id",
+          fields: [
+            { name: "object_id", type: "oid" },
+            { name: "cell_name", type: "string" },
+            { name: "azimuth", type: "double" },
+          ],
+          source: cells.map(
+            (cell) =>
+              new Graphic({
+                // Cell coordinates are in the workspace coordinate system
+                geometry: projectOperator.execute(
+                  new Point({
+                    x: cell.x,
+                    y: cell.y,
+                    spatialReference: workspaceSpatialReference(workspace),
+                  }),
+                  viewElement.spatialReference,
+                ),
+                attributes: {
+                  object_id: Number(cell.object_id),
+                  cell_name: cell.cell_name,
+                  azimuth: Number(cell.azimuth) || 0,
+                },
+              }),
+          ),
+          renderer: cellRenderer,
+          popupTemplate: { title: "{cell_name}" },
+        });
+        viewElement.map.add(cellsLayer);
+
+        const {
+          extent_xmin: xmin,
+          extent_ymin: ymin,
+          extent_xmax: xmax,
+          extent_ymax: ymax,
+        } = workspace;
+        if (xmin != null) {
+          const extent = new Extent({
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+            spatialReference: workspaceSpatialReference(workspace),
+          });
+          await viewElement.goTo(
+            projectOperator.execute(extent, viewElement.spatialReference),
+          );
+        }
+        setStatus(`${cells.length} cells loaded`);
+      }
+
+      // --------------------------------------------------------------------------
+      // EMF calculation
+      // --------------------------------------------------------------------------
+
+      // Starts the EMF calculation for all cells, waits until the task is finished and shows the result raster
+      async function calculateEmf() {
+        setStatus("Starting calculation…", true);
+        const { id } = await callCeApi(`/${workspaceId}/calculations/emf`, {
+          calculationName: "EMF sample",
+          cellIds: cells.map((cell) => cell.object_id),
+          cellTemplateId: Number($("cellTemplate").value),
+          cellSize: Number($("cellSize").value),
+        });
+
+        // Poll the task: calculation_status_id 0 = queued, 1 = running, 2 = done, higher = failed
+        let task;
+        do {
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          task = await callCeApi(
+            `/${workspaceId}/calculations/tasks/${id}?getFullData=false`,
+          );
+          setStatus(
+            `Task ${id}: ${JSON.parse(task.task_log || "[]").at(-1)?.m ?? "queued"}`,
+            true,
+          );
+        } while (task.calculation_status_id < 2);
+        if (task.calculation_status_id !== 2)
+          throw new Error(`Task ${id} failed`);
+
+        // emf.tif (exposure in mW/m²; emfMvm.tif: field strength in mV/m) is streamed straight from the API
+        const bands = [...EMF_BANDS].sort((a, b) => a.min - b.min);
+        viewElement.map.add(
+          new ImageryTileLayer({
+            title: `EMF ${id} (mW/m²)`,
+            url: `${apiUrl}/${workspaceId}/calculations/tasks/${id}/results/files/emf.tif`,
+            customParameters: { token, volatile: false },
+            renderer: {
+              type: "class-breaks",
+              field: "value",
+              classBreakInfos: bands.map((band, i) => ({
+                minValue: band.min,
+                maxValue: bands[i + 1]?.min ?? Number.MAX_VALUE,
+                label: `≥ ${band.min}`,
+                symbol: { type: "simple-fill", color: band.color },
+              })),
+            },
+            opacity: 0.7,
+          }),
+          0,
+        ); // below the cells
+        setStatus(`Task ${id} done`);
+      }
+
+      // Result rasters in the layer list: legend plus "Zoom to" and "Remove" actions
+      const layerList = document.querySelector("arcgis-layer-list");
+      layerList.listItemCreatedFunction = ({ item }) => {
+        if (item.layer.type !== "imagery-tile") return;
+        item.panel = { content: "legend", open: true };
+        item.actionsSections = [
+          [
+            { title: "Zoom to", icon: "zoom-to-object", id: "zoom" },
+            { title: "Remove", icon: "trash", id: "remove" },
+          ],
+        ];
+      };
+      layerList.addEventListener(
+        "arcgisTriggerAction",
+        ({ detail: { action, item } }) => {
+          if (action.id === "zoom")
+            item.layer.when(() =>
+              viewElement.goTo(
+                projectOperator.execute(
+                  item.layer.fullExtent,
+                  viewElement.spatialReference,
+                ),
+              ),
+            );
+          if (action.id === "remove") viewElement.map.remove(item.layer);
+        },
+      );
+
+      // Runs an action with the button disabled and errors shown in the status line
+      async function run(action) {
+        $("calculate").disabled = true;
+        try {
+          await action();
+          $("calculate").disabled = false;
+        } catch (error) {
+          setStatus("Error: " + error.message);
+          $("calculate").disabled = !cells.length;
+        }
+      }
+      $("calculate").addEventListener("click", () => run(calculateEmf));
+      $("workspace").addEventListener("calciteSelectChange", (event) => {
+        workspaceId = event.target.value;
+        remember("workspaceId", workspaceId);
+        run(loadCells);
+      });
+      $("cellTemplate").addEventListener("calciteSelectChange", (event) =>
+        remember("emf.templateId", event.target.value),
+      );
+
+      // --------------------------------------------------------------------------
+      // Start
+      // --------------------------------------------------------------------------
+      // "Connect" remembers the entered API URL and reloads the page, which then connects to it
+      $("apiSection").hidden = Boolean(CE_API_URL);
+      $("apiUrl").value = apiUrl;
+      $("connect").addEventListener("click", () => {
+        const url = $("apiUrl").value.trim();
+        if (!url) return;
+        remember("apiUrl", url);
+        location.href = location.pathname;
+      });
+
+      if (!apiUrl) {
+        setStatus("Enter the URL of your CE Express API and click Connect.");
+      } else {
+        // Sign in, list the workspaces and cell templates, then load the cells of the selected workspace
+        run(async () => {
+          setStatus("Signing in…", true);
+          const user = await signIn();
+          await loadWorkspaces();
+          await loadCellTemplates();
+          await loadCells();
+          setStatus(`Signed in (${user}) · ${cells.length} cells loaded`);
+        });
+      }
+    </script>
+  </body>
+</html>
